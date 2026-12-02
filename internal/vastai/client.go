@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,17 +37,31 @@ var actualStatusFor = map[string]string{
 	IntendedStatusStopped: ActualStatusExited,
 }
 
-const pollInterval = 10 * time.Second
+// pollInterval is a variable only so that tests can shorten it.
+var pollInterval = 10 * time.Second
+
+const (
+	// requestTimeout bounds one attempt of an ordinary request.
+	requestTimeout = 60 * time.Second
+	// rentTimeout bounds one attempt of the rent request, see CreateInstance.
+	rentTimeout = 5 * time.Minute
+)
 
 var (
 	ErrNotFound = errors.New("not found")
 	// ErrOfferUnavailable is returned by CreateInstance when the offer was
 	// rented by someone else or withdrawn between the search and the rent.
 	ErrOfferUnavailable = errors.New("offer no longer available")
+	// ErrRentOutcomeUnknown is returned by CreateInstance when the rent
+	// request got no usable answer, so the offer may or may not be rented.
+	ErrRentOutcomeUnknown = errors.New("the outcome of the rent request is unknown: " +
+		"the offer may have been rented, check the Vast.ai console for an instance that Terraform does not track")
 )
 
 type Client struct {
 	*ClientWithResponses
+	// rent sends the rent request, with rentTimeout instead of requestTimeout.
+	rent   *ClientWithResponses
 	bearer string
 }
 
@@ -57,12 +72,29 @@ func New(apiKey, baseURL string) (*Client, error) {
 		req.Header.Set("Accept", "application/json")
 		return nil
 	}
+	c, err := newAPIClient(baseURL, requestTimeout, auth)
+	if err != nil {
+		return nil, err
+	}
+	rent, err := newAPIClient(baseURL, rentTimeout, auth)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{ClientWithResponses: c, rent: rent, bearer: bearer}, nil
+}
+
+// newAPIClient builds the generated client on top of an HTTP client that
+// retries rate limited requests and gives each attempt the given timeout.
+func newAPIClient(baseURL string, timeout time.Duration, auth RequestEditorFn) (*ClientWithResponses, error) {
 	rc := retryablehttp.NewClient()
 	rc.Logger = nil
 	rc.RetryMax = 4
 	rc.RetryWaitMin = time.Second
 	rc.RetryWaitMax = 30 * time.Second
-	rc.HTTPClient.Timeout = 60 * time.Second // per attempt
+	rc.HTTPClient.Timeout = timeout // per attempt
+	// Only a 429 is retried here: it means the request was not processed, so
+	// repeating it is safe for every method. Anything else may have gone
+	// through, and repeating a rent could rent twice.
 	rc.CheckRetry = func(_ context.Context, resp *http.Response, err error) (bool, error) {
 		return err == nil && resp.StatusCode == http.StatusTooManyRequests, nil
 	}
@@ -70,14 +102,10 @@ func New(apiKey, baseURL string) (*Client, error) {
 	// Hand the last 429 back to the caller instead of swallowing it, so
 	// check() can surface the API's own "requests too frequent" message.
 	rc.ErrorHandler = retryablehttp.PassthroughErrorHandler
-	c, err := NewClientWithResponses(baseURL,
+	return NewClientWithResponses(baseURL,
 		WithHTTPClient(rc.StandardClient()),
 		WithRequestEditorFn(auth),
 	)
-	if err != nil {
-		return nil, err
-	}
-	return &Client{ClientWithResponses: c, bearer: bearer}, nil
 }
 
 // rateLimitBackoff spaces out retries after a 429. vast.ai enforces a minimum
@@ -192,18 +220,30 @@ func (c *Client) SearchOffers(ctx context.Context, query map[string]any) ([]Offe
 }
 
 // CreateInstance rents an offer and returns the ID of the new instance.
+//
+// The rent is the one request that must not be abandoned half way: if the API
+// rents the instance but the answer never reaches us, the instance bills
+// without anyone knowing its ID. The request therefore ignores cancellation of
+// ctx, so an interrupted apply still waits for the answer, and it gets
+// rentTimeout rather than requestTimeout for a slow API. When it fails without
+// an answer all the same, the error wraps ErrRentOutcomeUnknown.
 func (c *Client) CreateInstance(ctx context.Context, offerID int64, body CreateInstanceJSONRequestBody) (instanceID int64, err error) {
-	r, err := c.CreateInstanceWithResponse(ctx, int(offerID), body)
+	r, err := c.rent.CreateInstanceWithResponse(context.WithoutCancel(ctx), int(offerID), body)
 	if err := check(r, err); err != nil {
-		// A taken offer answers 404 "no_such_ask"; with cancel_unavail it
-		// answers 410 when the instance could not start on it.
-		if hasStatus(err, http.StatusNotFound) || hasStatus(err, http.StatusGone) || hasCode(err, "no_such_ask") {
+		var apiErr *APIError
+		switch {
+		case !errors.As(err, &apiErr):
+			// No answer from the API at all: a network error or a timeout.
+			err = fmt.Errorf("%w: %w", ErrRentOutcomeUnknown, err)
+		case hasStatus(err, http.StatusNotFound) || hasStatus(err, http.StatusGone) || hasCode(err, "no_such_ask"):
+			// A taken offer answers 404 "no_such_ask"; with cancel_unavail it
+			// answers 410 when the instance could not start on it.
 			err = fmt.Errorf("%w: %w", ErrOfferUnavailable, err)
 		}
 		return 0, fmt.Errorf("creating instance from offer %d: %w", offerID, err)
 	}
 	if r.JSON200 == nil || r.JSON200.NewContract == nil {
-		return 0, fmt.Errorf("creating instance from offer %d: no instance ID in response: %s", offerID, r.Body)
+		return 0, fmt.Errorf("creating instance from offer %d: %w: no instance ID in response: %s", offerID, ErrRentOutcomeUnknown, r.Body)
 	}
 	return int64(*r.JSON200.NewContract), nil
 }
@@ -285,6 +325,24 @@ func isErrorStatusMsg(msg string) bool {
 	return strings.HasPrefix(strings.ToLower(msg), "error")
 }
 
+// transient reports whether a failed status poll is worth repeating: the API
+// rate limited the request or failed on its side, or the request got no
+// answer at all (a network error or the HTTP client's timeout).
+func transient(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= http.StatusInternalServerError
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
+// WaitForIntendedStatus polls the instance until it reaches the actual status
+// that belongs to intendedStatus, or is gone for IntendedStatusGone.
+//
+// Polls that fail transiently are repeated until ctx ends, so ctx should carry
+// a deadline: one bad answer in a long wait is no reason to give up on an
+// instance that is coming up fine. Any other error ends the wait at once.
 func (c *Client) WaitForIntendedStatus(ctx context.Context, instanceID int64, intendedStatus string, terminalActualStatuses []string) (*Instance, error) {
 	if intendedStatus == "" {
 		intendedStatus = IntendedStatusRunning
@@ -298,22 +356,33 @@ func (c *Client) WaitForIntendedStatus(ctx context.Context, instanceID int64, in
 	defer ticker.Stop()
 
 	var last *Instance
+	// pollErr is the error of the latest poll if it failed transiently. Such
+	// polls are repeated, so without it a wait that ran out of time would
+	// not say that it never got an answer.
+	var pollErr error
 	// context.Cause names the timeout that expired, if the caller set one.
 	expired := func() error {
 		lastStatus := "none seen"
 		if last != nil {
 			lastStatus = strconv.Quote(last.ActualStatus.GetOrEmpty())
 		}
+		if pollErr != nil {
+			lastStatus += fmt.Sprintf(", last poll failed (%s)", pollErr)
+		}
 		return fmt.Errorf("waiting for instance %d to reach intended status %q, last actual status %s: %w", instanceID, intendedStatus, lastStatus, context.Cause(ctx))
 	}
 	for {
 		inst, err := c.ShowInstance(ctx, instanceID)
+		if err == nil {
+			pollErr = nil
+		}
 		switch {
-		case hasStatus(err, http.StatusTooManyRequests):
 		case errors.Is(err, ErrNotFound) && intendedStatus == IntendedStatusGone:
 			return last, nil
 		case err != nil && ctx.Err() != nil:
 			return last, expired()
+		case transient(err):
+			pollErr = err
 		case err != nil:
 			return last, err
 		case intendedStatus == IntendedStatusGone:

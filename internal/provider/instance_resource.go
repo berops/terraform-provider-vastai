@@ -608,7 +608,7 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 		offerID, instanceID, err = r.rentMatchingOffer(ctx, opCtx, model.SearchOffer, reqBody)
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating an instance", errDetail(opCtx, err))
+		resp.Diagnostics.AddError("Error creating an instance", err.Error())
 		return
 	}
 
@@ -699,7 +699,7 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// A timed out update leaves the instance as it is: it was there before
+	// A timed out update leaves the instance in place: it was there before
 	// the update, and destroying it would throw away the user's disk.
 	ctx, cancel := withTimeout(ctx, "update", updateTimeout)
 	defer cancel()
@@ -726,11 +726,20 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 			return
 		}
 
+		// The API has accepted the change from here on. Record it before the
+		// wait can fail, a timeout included: with the old values left in
+		// state, going back to them in the config would plan nothing while
+		// the instance had in fact been told to change.
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("label"), planModel.Label)...)
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("target_state"), planModel.TargetState)...)
+
 		terminalActualStatuses := []string{vastai.ActualStatusUnknown, vastai.ActualStatusOffline}
 		var err error
 		inst, err = r.client.WaitForIntendedStatus(ctx, instanceID, planModel.TargetState.ValueString(), terminalActualStatuses)
 		if err != nil {
-			resp.Diagnostics.AddError("Error waiting for instance after update", err.Error())
+			resp.Diagnostics.AddError("Error waiting for instance after update", fmt.Sprintf(
+				"%s.\n\nThe API accepted the change and it is recorded in state, but instance %d has not settled in its target state yet.",
+				err, instanceID))
 			return
 		}
 	}

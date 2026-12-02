@@ -120,20 +120,10 @@ func (r *sshKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	createTimeout, diags := model.Timeouts.Create(ctx, defaultCreateTimeout)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// opCtx carries the create timeout. The request itself runs on ctx: cut
-	// off half way, it could leave a key registered whose ID the provider
-	// never learned and so could not record in state. It is bounded by the
-	// HTTP client's own timeout instead, and the create timeout is checked
-	// once the request is back.
-	opCtx, cancel := withTimeout(ctx, "create", createTimeout)
-	defer cancel()
-
+	// No create timeout is applied here. Registering a key is a single
+	// request with nothing to wait for afterwards, and cutting that request
+	// off half way could leave a key registered whose ID the provider never
+	// learned. It is bounded by the HTTP client's own timeout.
 	key, err := r.client.CreateSSHKey(ctx, model.PublicKey.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Error creating SSH key", err.Error())
@@ -143,14 +133,6 @@ func (r *sshKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 	model.applySSHKey(key)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
-
-	// The key is in state by now, so failing here makes Terraform track it as
-	// tainted rather than lose it.
-	if timedOut(opCtx) {
-		resp.Diagnostics.AddError("Timed out creating SSH key", fmt.Sprintf(
-			"%s.\n\nSSH key %d was registered in the meantime and is kept in state as tainted: the next apply replaces it, or run destroy to remove it.",
-			context.Cause(opCtx), key.ID))
-	}
 }
 
 func (r *sshKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

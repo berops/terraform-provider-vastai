@@ -17,9 +17,8 @@ import (
 
 // Default timeouts of every resource, used for whatever its `timeouts` block
 // leaves unset. They are sized for the slowest operation any resource has, so
-// that a new resource can use them as they are. Variables only so that tests
-// can shorten them: the block itself accepts nothing below a minute.
-var (
+// that a new resource can use them as they are.
+const (
 	defaultCreateTimeout = 25 * time.Minute
 	defaultReadTimeout   = 5 * time.Minute
 	defaultUpdateTimeout = 15 * time.Minute
@@ -74,13 +73,15 @@ func timeoutsBlock() schema.Block {
 			Validators: []validator.String{minutesValidator{}},
 		}
 	}
+	// Read and Delete have no plan to take the block from.
+	const fromState = " Only takes effect once it has been applied, Terraform reads it from state."
 	attributes := map[string]schema.Attribute{
-		"create": attribute(defaultCreateTimeout, "A timed out create fails and keeps what was created in state as tainted, "+
+		"create": attribute(defaultCreateTimeout, "Bounds the waiting for the resource to become ready, the request that creates it is never cut off. "+
+			"A timed out create fails and keeps what was created in state as tainted, "+
 			"so the next apply replaces it and a destroy removes it. Until then it stays provisioned."),
-		"read":   attribute(defaultReadTimeout, "A timed out read fails and leaves the state unchanged."),
+		"read":   attribute(defaultReadTimeout, "A timed out read fails and leaves the state unchanged."+fromState),
 		"update": attribute(defaultUpdateTimeout, "A timed out update fails and leaves the resource in place."),
-		"delete": attribute(defaultDeleteTimeout, "A timed out delete fails and keeps the resource in state, so the next apply retries it. "+
-			"Only takes effect once it has been applied, Terraform reads it from state."),
+		"delete": attribute(defaultDeleteTimeout, "A timed out delete fails and keeps the resource in state, so the next apply retries it."+fromState),
 	}
 	attrTypes := map[string]attr.Type{}
 	for name := range attributes {
@@ -105,7 +106,7 @@ func (e *timeoutError) Error() string {
 }
 
 // shortDuration formats d the way the block takes it, 90m rather than
-// 1h30m0s. Only the shortened timeouts of tests are not whole minutes.
+// 1h30m0s. Timeouts are whole minutes, anything else is printed as Go does.
 func shortDuration(d time.Duration) string {
 	if d%time.Minute != 0 {
 		return d.String()

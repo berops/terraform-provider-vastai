@@ -231,7 +231,9 @@ func (r *instanceResource) rentMatchingOffer(ctx, opCtx context.Context, block t
 	query := searchOfferQuery(block)
 	offers, err := r.client.SearchOffers(opCtx, query)
 	if err != nil {
-		return 0, 0, err
+		// Only the search runs on opCtx, so only its errors can be down to
+		// the create timeout. Rent errors below are reported as they are.
+		return 0, 0, errors.New(errDetail(opCtx, err))
 	}
 	if len(offers) == 0 {
 		return 0, 0, fmt.Errorf("no offers on the marketplace match the search criteria, relax them or retry later:\n%s", prettyJSON(query))
