@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"slices"
@@ -40,11 +41,28 @@ var actualStatusFor = map[string]string{
 // pollInterval is a variable only so that tests can shorten it.
 var pollInterval = 10 * time.Second
 
+// retryWaitMin is the wait before the first retry of a request, doubled for
+// each further one. A variable only so that tests can shorten it.
+var retryWaitMin = time.Second
+
 const (
 	// requestTimeout bounds one attempt of an ordinary request.
 	requestTimeout = 60 * time.Second
-	// rentTimeout bounds one attempt of the rent request, see CreateInstance.
-	rentTimeout = 5 * time.Minute
+	// createTimeout bounds one attempt of a request that creates something,
+	// see Client.create.
+	createTimeout = 5 * time.Minute
+
+	// maxRetries caps the retries of one request, whatever made each of them
+	// necessary. It is sized for rate limiting: vast.ai turns down a call that
+	// follows too closely on another to the same endpoint, which the resources
+	// that Terraform handles in parallel run into easily. Such an answer comes
+	// at once and a short wait cures it, so these retries are cheap.
+	maxRetries = 4
+	// maxFailureRetries caps how many of those retries may follow a failure
+	// other than rate limiting, a server error or no answer. A failure that
+	// outlasts them usually lasts a while and each attempt may take its full
+	// timeout, so more retries would only delay the error.
+	maxFailureRetries = 2
 )
 
 var (
@@ -56,12 +74,25 @@ var (
 	// request got no usable answer, so the offer may or may not be rented.
 	ErrRentOutcomeUnknown = errors.New("the outcome of the rent request is unknown: " +
 		"the offer may have been rented, check the Vast.ai console for an instance that Terraform does not track")
+	// errNotJSON is returned for a successful answer that is not JSON. The API
+	// always answers in JSON, so such an answer comes from something in front
+	// of it, a proxy's maintenance page for one, and says nothing about what
+	// was asked for.
+	errNotJSON = errors.New("the answer is not the JSON the API sends")
 )
 
 type Client struct {
+	// The embedded client sends every request that is safe to repeat: reads,
+	// and writes that lead to the same result when sent twice.
 	*ClientWithResponses
-	// rent sends the rent request, with rentTimeout instead of requestTimeout.
-	rent   *ClientWithResponses
+	// create sends the two requests that create something, renting an offer
+	// and registering an SSH key. A server error or a missing answer does not
+	// prove that such a request was not carried out, so they are only retried
+	// when rate limited: sent again otherwise, the rent would find its offer
+	// taken and move on to rent another. They also get createTimeout instead
+	// of requestTimeout, so that a slow answer carrying the new ID is not
+	// given up on.
+	create *ClientWithResponses
 	bearer string
 }
 
@@ -72,50 +103,123 @@ func New(apiKey, baseURL string) (*Client, error) {
 		req.Header.Set("Accept", "application/json")
 		return nil
 	}
-	c, err := newAPIClient(baseURL, requestTimeout, auth)
+	c, err := newAPIClient(baseURL, requestTimeout, true, auth)
 	if err != nil {
 		return nil, err
 	}
-	rent, err := newAPIClient(baseURL, rentTimeout, auth)
+	create, err := newAPIClient(baseURL, createTimeout, false, auth)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{ClientWithResponses: c, rent: rent, bearer: bearer}, nil
+	return &Client{ClientWithResponses: c, create: create, bearer: bearer}, nil
 }
 
 // newAPIClient builds the generated client on top of an HTTP client that
-// retries rate limited requests and gives each attempt the given timeout.
-func newAPIClient(baseURL string, timeout time.Duration, auth RequestEditorFn) (*ClientWithResponses, error) {
+// gives each attempt the given timeout and retries a failed request up to
+// maxRetries times, backing off in between.
+//
+// What is retried is the library's default policy, the usual one of HTTP
+// clients: a request that got no answer (a network error or a timeout), 429
+// Too Many Requests, and every 5xx but 501. Those may clear by themselves,
+// any other answer will be the same when asked again. Only maxFailureRetries
+// of the retries may be for something other than a 429, see retryRepeatable.
+//
+// That policy repeats a request without knowing whether the first one was
+// carried out, so it only suits a request that is safe to repeat. With
+// repeatable false only a 429 is retried, the one failure that says the
+// request was not processed.
+func newAPIClient(baseURL string, timeout time.Duration, repeatable bool, auth RequestEditorFn) (*ClientWithResponses, error) {
 	rc := retryablehttp.NewClient()
 	rc.Logger = nil
-	rc.RetryMax = 4
-	rc.RetryWaitMin = time.Second
+	rc.RetryMax = maxRetries
+	rc.RetryWaitMin = retryWaitMin
 	rc.RetryWaitMax = 30 * time.Second
 	rc.HTTPClient.Timeout = timeout // per attempt
-	// Only a 429 is retried here: it means the request was not processed, so
-	// repeating it is safe for every method. Anything else may have gone
-	// through, and repeating a rent could rent twice.
-	rc.CheckRetry = func(_ context.Context, resp *http.Response, err error) (bool, error) {
-		return err == nil && resp.StatusCode == http.StatusTooManyRequests, nil
+	rc.HTTPClient.Transport = wholeAnswer{rc.HTTPClient.Transport}
+	rc.CheckRetry = retryRepeatable
+	if !repeatable {
+		rc.CheckRetry = retryRateLimited
 	}
-	rc.Backoff = rateLimitBackoff
-	// Hand the last 429 back to the caller instead of swallowing it, so
-	// check() can surface the API's own "requests too frequent" message.
+	rc.Backoff = retryBackoff
+	// Hand the last answer back to the caller instead of swallowing it, so
+	// check() can surface the API's own message, e.g. "requests too frequent".
 	rc.ErrorHandler = retryablehttp.PassthroughErrorHandler
+	httpClient := rc.StandardClient()
+	httpClient.Transport = countFailures{httpClient.Transport}
 	return NewClientWithResponses(baseURL,
-		WithHTTPClient(rc.StandardClient()),
+		WithHTTPClient(httpClient),
 		WithRequestEditorFn(auth),
 	)
 }
 
-// rateLimitBackoff spaces out retries after a 429. vast.ai enforces a minimum
-// interval between calls to the same endpoint and answers a too-early call
-// with "Retry-After: 0", which the library's default backoff takes literally,
-// burning every retry within the same sub-second window. We always wait at
-// least minWait*2^attempt (1s, 2s, 4s, 8s) and only let Retry-After lengthen that
-// wait, never shorten it.
-func rateLimitBackoff(minWait, maxWait time.Duration, attemptNum int, resp *http.Response) time.Duration {
+// failuresKey is the context key of a request's count of attempts that failed
+// for something other than rate limiting.
+type failuresKey struct{}
+
+// countFailures gives every request that count, for retryRepeatable to keep.
+// It sits outside the retries, which all see the context of the one request.
+type countFailures struct{ next http.RoundTripper }
+
+func (t countFailures) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := context.WithValue(req.Context(), failuresKey{}, new(int))
+	return t.next.RoundTrip(req.WithContext(ctx))
+}
+
+// retryRepeatable is the retry policy of requests that are safe to repeat, see
+// newAPIClient. It is the library's default one, except that it stops
+// retrying a request once more than maxFailureRetries of its attempts have
+// failed for something other than rate limiting.
+func retryRepeatable(ctx context.Context, resp *http.Response, err error) (bool, error) {
+	retry, checkErr := retryablehttp.DefaultRetryPolicy(ctx, resp, err)
+	rateLimited := err == nil && resp.StatusCode == http.StatusTooManyRequests
+	failures, counted := ctx.Value(failuresKey{}).(*int)
+	if !retry || rateLimited || !counted {
+		return retry, checkErr
+	}
+	*failures++
+	return *failures <= maxFailureRetries, checkErr
+}
+
+// wholeAnswer reads the body of every answer before handing the answer on. A
+// connection that breaks off in the middle of a body then fails the request
+// the same way as one that got no answer at all: it is retried by the same
+// rules and reaches the caller as the same kind of error. Read later, by the
+// generated client, such a failure would be neither.
+type wholeAnswer struct{ next http.RoundTripper }
+
+func (t wholeAnswer) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("reading the answer (status %d): %w", resp.StatusCode, err)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return resp, nil
+}
+
+// retryRateLimited is the retry policy of requests that are not safe to
+// repeat, see newAPIClient.
+func retryRateLimited(_ context.Context, resp *http.Response, err error) (bool, error) {
+	return err == nil && resp.StatusCode == http.StatusTooManyRequests, nil
+}
+
+// retryBackoff spaces out retries. The wait doubles with every attempt and
+// gets up to half as much again at random (1-1.5s, 2-3s, 4-6s, then 8-12s),
+// which keeps the requests of resources that Terraform handles in parallel
+// from retrying in step.
+//
+// vast.ai enforces a minimum interval between calls to the same endpoint and
+// answers a too-early call with a 429 and "Retry-After: 0", which the
+// library's default backoff takes literally, burning every retry within the
+// same sub-second window. We always wait at least minWait*2^attempt and only
+// let Retry-After lengthen that wait, never shorten it.
+func retryBackoff(minWait, maxWait time.Duration, attemptNum int, resp *http.Response) time.Duration {
 	wait := minWait * time.Duration(1<<uint(attemptNum))
+	wait += rand.N(wait/2 + 1)
 	if resp != nil {
 		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
 			wait = max(wait, time.Duration(secs)*time.Second)
@@ -168,6 +272,16 @@ func check(r response, err error) error {
 		Code:       env.Error,
 		Message:    cmp.Or(env.Msg, env.Detail, env.Error, strings.TrimSpace(string(body)), http.StatusText(r.StatusCode())),
 	}
+}
+
+// excerpt returns the start of an unexpected body, enough to recognise it in
+// an error message.
+func excerpt(body []byte) string {
+	const limit = 200
+	if len(body) > limit {
+		return strings.TrimSpace(string(body[:limit])) + "..."
+	}
+	return strings.TrimSpace(string(body))
 }
 
 func hasCode(err error, code string) bool {
@@ -224,16 +338,19 @@ func (c *Client) SearchOffers(ctx context.Context, query map[string]any) ([]Offe
 // The rent is the one request that must not be abandoned half way: if the API
 // rents the instance but the answer never reaches us, the instance bills
 // without anyone knowing its ID. The request therefore ignores cancellation of
-// ctx, so an interrupted apply still waits for the answer, and it gets
-// rentTimeout rather than requestTimeout for a slow API. When it fails without
-// an answer all the same, the error wraps ErrRentOutcomeUnknown.
+// ctx, so an interrupted apply still waits for the answer, and it goes through
+// c.create, which waits longer for a slow API and only sends it again when it
+// was rate limited. When it gets no usable answer all the same, the error
+// wraps ErrRentOutcomeUnknown.
 func (c *Client) CreateInstance(ctx context.Context, offerID int64, body CreateInstanceJSONRequestBody) (instanceID int64, err error) {
-	r, err := c.rent.CreateInstanceWithResponse(context.WithoutCancel(ctx), int(offerID), body)
+	r, err := c.create.CreateInstanceWithResponse(context.WithoutCancel(ctx), int(offerID), body)
 	if err := check(r, err); err != nil {
 		var apiErr *APIError
 		switch {
-		case !errors.As(err, &apiErr):
-			// No answer from the API at all: a network error or a timeout.
+		case !errors.As(err, &apiErr) || apiErr.StatusCode >= http.StatusInternalServerError:
+			// No answer at all (a network error or a timeout), or one that
+			// says the request failed on the server's side, which may have
+			// been before or after the offer was rented.
 			err = fmt.Errorf("%w: %w", ErrRentOutcomeUnknown, err)
 		case hasStatus(err, http.StatusNotFound) || hasStatus(err, http.StatusGone) || hasCode(err, "no_such_ask"):
 			// A taken offer answers 404 "no_such_ask"; with cancel_unavail it
@@ -253,7 +370,13 @@ func (c *Client) ShowInstance(ctx context.Context, instanceID int64) (*Instance,
 	if err := check(r, err); err != nil {
 		return nil, fmt.Errorf("showing instance %d: %w", instanceID, err)
 	}
-	if r.JSON200 == nil || r.JSON200.Instances == nil || r.JSON200.Instances.ID == nil {
+	if r.JSON200 == nil {
+		// check() lets every 2xx through. Taking this one for a missing
+		// instance would drop an instance from state that may still be rented.
+		return nil, fmt.Errorf("showing instance %d: %w (status %d, content type %q): %s", instanceID, errNotJSON,
+			r.StatusCode(), r.HTTPResponse.Header.Get("Content-Type"), excerpt(r.Body))
+	}
+	if r.JSON200.Instances == nil || r.JSON200.Instances.ID == nil {
 		return nil, fmt.Errorf("showing instance %d: %w", instanceID, ErrNotFound)
 	}
 	return r.JSON200.Instances, nil
@@ -326,15 +449,37 @@ func isErrorStatusMsg(msg string) bool {
 }
 
 // transient reports whether a failed status poll is worth repeating: the API
-// rate limited the request or failed on its side, or the request got no
-// answer at all (a network error or the HTTP client's timeout).
+// rate limited the request or failed on its side, the request got no whole
+// answer (a network error or the HTTP client's timeout), or something in
+// front of the API answered in its place.
+//
+// Which statuses and which network errors can clear by themselves is left to
+// the policy that also decides on the retries of a request, see newAPIClient.
+// It rules out a 501 and errors like an untrusted certificate, which would
+// otherwise be polled until the timeout instead of being reported at once.
 func transient(err error) bool {
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= http.StatusInternalServerError
+	var (
+		apiErr *APIError
+		urlErr *url.Error
+		retry  bool
+	)
+	switch {
+	case errors.As(err, &apiErr):
+		retry, _ = retryablehttp.DefaultRetryPolicy(context.Background(), &http.Response{StatusCode: apiErr.StatusCode}, nil)
+	case errors.As(err, &urlErr):
+		// The policy takes the *url.Error itself, not an error that wraps it.
+		retry, _ = retryablehttp.DefaultRetryPolicy(context.Background(), nil, urlErr)
+	default:
+		retry = errors.Is(err, errNotJSON)
 	}
-	var urlErr *url.Error
-	return errors.As(err, &urlErr)
+	return retry
+}
+
+// ReachedIntendedStatus reports whether inst is in the actual status that
+// belongs to intendedStatus.
+func ReachedIntendedStatus(inst *Instance, intendedStatus string) bool {
+	want, ok := actualStatusFor[cmp.Or(intendedStatus, IntendedStatusRunning)]
+	return ok && inst.ActualStatus.GetOrEmpty() == want
 }
 
 // WaitForIntendedStatus polls the instance until it reaches the actual status
@@ -441,7 +586,7 @@ func (k sshKeyJSON) sshKey() SSHKey {
 }
 
 func (c *Client) CreateSSHKey(ctx context.Context, publicKey string) (SSHKey, error) {
-	r, err := readResponse(c.ClientInterface.CreateSSHKey(ctx, CreateSSHKeyJSONRequestBody{SSHKey: publicKey}))
+	r, err := readResponse(c.create.CreateSSHKey(ctx, CreateSSHKeyJSONRequestBody{SSHKey: publicKey}))
 	if err := check(r, err); err != nil {
 		return SSHKey{}, fmt.Errorf("creating ssh key: %w", err)
 	}

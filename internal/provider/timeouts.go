@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -57,14 +59,17 @@ func (v minutesValidator) ValidateString(ctx context.Context, req validator.Stri
 	resp.Diagnostics.Append(validatordiag.InvalidAttributeValueMatchDiagnostic(req.Path, v.Description(ctx), value))
 }
 
-// timeoutsBlock builds the `timeouts` block, which is the same for every
-// resource. A timed out operation always fails and leaves what exists in
-// state, the provider never removes a resource on its own.
+// timeoutsBlock builds the `timeouts` block with an attribute for each of the
+// given operations, out of "create", "read", "update" and "delete". A resource
+// only lists the operations it applies a timeout to, so that the block offers
+// nothing that would have no effect. An attribute is the same on every
+// resource that has it. A timed out operation always fails and leaves what
+// exists in state, the provider never removes a resource on its own.
 //
 // The block is built here rather than with timeouts.Block, which accepts any
 // Go duration, to restrict the values to minutes. It keeps the library's type,
 // so models still read it with timeouts.Value.
-func timeoutsBlock() schema.Block {
+func timeoutsBlock(operations ...string) schema.Block {
 	attribute := func(d time.Duration, onTimeout string) schema.Attribute {
 		return schema.StringAttribute{
 			Optional: true,
@@ -83,6 +88,9 @@ func timeoutsBlock() schema.Block {
 		"update": attribute(defaultUpdateTimeout, "A timed out update fails and leaves the resource in place."),
 		"delete": attribute(defaultDeleteTimeout, "A timed out delete fails and keeps the resource in state, so the next apply retries it."+fromState),
 	}
+	maps.DeleteFunc(attributes, func(operation string, _ schema.Attribute) bool {
+		return !slices.Contains(operations, operation)
+	})
 	attrTypes := map[string]attr.Type{}
 	for name := range attributes {
 		attrTypes[name] = types.StringType

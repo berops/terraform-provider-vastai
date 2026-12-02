@@ -54,7 +54,8 @@ func (r *sshKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Registers an SSH public key on the Vast.ai account.",
 		Blocks: map[string]schema.Block{
-			"timeouts": timeoutsBlock(),
+			// No create timeout, see Create.
+			"timeouts": timeoutsBlock("read", "update", "delete"),
 		},
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{

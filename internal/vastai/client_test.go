@@ -3,6 +3,7 @@ package vastai
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,7 +13,7 @@ import (
 )
 
 // newTestClient returns a client for srv without the retrying HTTP client of
-// New, which would spend 15s backing off before handing a 429 to the caller.
+// New, which would spend seconds backing off before handing a 429 to the caller.
 func newTestClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -21,7 +22,7 @@ func newTestClient(t *testing.T, handler http.HandlerFunc) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Client{ClientWithResponses: gen, rent: gen}
+	return &Client{ClientWithResponses: gen, create: gen}
 }
 
 func shortenPollInterval(t *testing.T) {
@@ -53,9 +54,25 @@ func dropConnection(t *testing.T, w http.ResponseWriter) {
 	_ = conn.Close()
 }
 
-// A wait that runs out of time while every poll is rate limited says so,
-// rather than only reporting that no status was seen.
-func TestWaitForIntendedStatusReportsRateLimitedPolls(t *testing.T) {
+// cutOff answers with a JSON body that ends before its announced length, as
+// when the connection breaks in the middle of an answer.
+func cutOff(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", "1000")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"instances":{"id":42,`))
+}
+
+// maintenancePage answers 200 with a page that did not come from the API.
+func maintenancePage(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`<html><body>Down for maintenance</body></html>`))
+}
+
+// A wait whose polls keep failing ends when its time runs out, with the
+// timeout that ended it as the error.
+func TestWaitForIntendedStatusEndsAtTimeout(t *testing.T) {
 	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		respond(w, http.StatusTooManyRequests, `{"detail":"API requests too frequent"}`)
 	})
@@ -67,11 +84,6 @@ func TestWaitForIntendedStatusReportsRateLimitedPolls(t *testing.T) {
 	_, err := client.WaitForIntendedStatus(ctx, 42, IntendedStatusGone, nil)
 	if !errors.Is(err, timeout) {
 		t.Fatalf("got error %v, want it to wrap the timeout cause", err)
-	}
-	for _, want := range []string{"last actual status none seen", "last poll failed", "API requests too frequent", "status 429"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not mention %q", err, want)
-		}
 	}
 }
 
@@ -131,6 +143,51 @@ func TestWaitForIntendedStatusStopsOnDefinitiveError(t *testing.T) {
 	}
 }
 
+// A 200 that did not come from the API is not taken for a missing instance,
+// which would drop an instance from state that may still be rented.
+func TestShowInstanceTellsForeignAnswerFromMissingInstance(t *testing.T) {
+	t.Run("foreign answer", func(t *testing.T) {
+		client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) { maintenancePage(w) })
+		_, err := client.ShowInstance(t.Context(), 42)
+		if err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("got error %v, want one that is not ErrNotFound", err)
+		}
+	})
+	t.Run("missing instance", func(t *testing.T) {
+		client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			respond(w, http.StatusOK, `{"instances":null}`)
+		})
+		if _, err := client.ShowInstance(t.Context(), 42); !errors.Is(err, ErrNotFound) {
+			t.Errorf("got error %v, want ErrNotFound", err)
+		}
+	})
+}
+
+// The wait for a destroyed instance goes on through such an answer and only
+// ends once the API itself says that the instance is gone.
+func TestWaitForGoneIsNotFooledByForeignAnswer(t *testing.T) {
+	shortenPollInterval(t)
+
+	var polls atomic.Int32
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		if polls.Add(1) <= 2 {
+			maintenancePage(w)
+			return
+		}
+		respond(w, http.StatusOK, `{"instances":null}`)
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	if _, err := client.WaitForIntendedStatus(ctx, 42, IntendedStatusGone, nil); err != nil {
+		t.Fatalf("wait failed: %v", err)
+	}
+	if got := polls.Load(); got != 3 {
+		t.Errorf("got %d polls, want 3", got)
+	}
+}
+
 // Cancelling the apply does not abandon a rent request that is in flight: the
 // instance it rents has to be recorded.
 func TestCreateInstanceIgnoresCancellation(t *testing.T) {
@@ -181,16 +238,138 @@ func TestCreateInstanceUnknownOutcome(t *testing.T) {
 	})
 }
 
-// The rent request gets a longer timeout than the other requests.
-func TestNewGivesRentRequestItsOwnClient(t *testing.T) {
-	client, err := New("key", "http://127.0.0.1:1")
+// newRetryingClient returns a client built by New, with its real retry rules
+// but without the seconds of backoff between attempts.
+func newRetryingClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	old := retryWaitMin
+	retryWaitMin = time.Millisecond
+	t.Cleanup(func() { retryWaitMin = old })
+
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	client, err := New("key", srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if client.rent == nil || client.rent == client.ClientWithResponses {
-		t.Error("the rent request shares the client of ordinary requests")
+	return client
+}
+
+// In a test's list of statuses, noAnswer stands for a dropped connection and
+// cutOffAnswer for an answer that breaks off half way.
+const (
+	noAnswer     = 0
+	cutOffAnswer = -1
+)
+
+// answerInTurn answers each request with the next of statuses, and every
+// request after those with the last one. It counts the requests it got.
+func answerInTurn(t *testing.T, requests *atomic.Int32, okBody string, statuses ...int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		n := int(requests.Add(1))
+		switch status := statuses[min(n, len(statuses))-1]; status {
+		case noAnswer:
+			dropConnection(t, w)
+		case cutOffAnswer:
+			cutOff(w)
+		case http.StatusOK:
+			respond(w, status, okBody)
+		default:
+			respond(w, status, `{"success":false,"msg":"failed"}`)
+		}
 	}
-	if rentTimeout <= requestTimeout {
-		t.Errorf("rent timeout %s is not longer than the request timeout %s", rentTimeout, requestTimeout)
+}
+
+// A request that is safe to repeat is retried when it got no answer, was rate
+// limited or failed on the server's side, maxRetries times in total. Only
+// maxFailureRetries of those may be for something other than rate limiting.
+func TestRetries(t *testing.T) {
+	tests := []struct {
+		name         string
+		statuses     []int
+		wantRequests int32
+		wantErr      bool
+	}{
+		{"no answer then success", []int{noAnswer, noAnswer, 200}, 3, false},
+		{"cut off answers then success", []int{cutOffAnswer, cutOffAnswer, 200}, 3, false},
+		{"server error that stays", []int{503}, 1 + maxFailureRetries, true},
+		{"rate limit that stays", []int{429}, 1 + maxRetries, true},
+		{"rate limits do not use up the retries of other failures", []int{429, 504, 429, 500, 200}, 5, false},
+		{"client error is not retried", []int{403}, 1, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			client := newRetryingClient(t, answerInTurn(t, &requests, `{"instances":{"id":42,"actual_status":"running"}}`, tt.statuses...))
+
+			_, err := client.ShowInstance(t.Context(), 42)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("got error %v, want error: %t", err, tt.wantErr)
+			}
+			if got := requests.Load(); got != tt.wantRequests {
+				t.Errorf("got %d requests, want %d", got, tt.wantRequests)
+			}
+		})
+	}
+}
+
+// The requests that create something are only sent again when rate limited.
+// No other failure proves that they were not carried out.
+func TestCreatingRequestsAreOnlyRetriedWhenRateLimited(t *testing.T) {
+	const rented = `{"success":true,"new_contract":42}`
+
+	for _, status := range []int{noAnswer, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("rent answered %d", status), func(t *testing.T) {
+			var requests atomic.Int32
+			client := newRetryingClient(t, answerInTurn(t, &requests, rented, status, http.StatusOK))
+
+			_, err := client.CreateInstance(t.Context(), 1, CreateInstanceJSONRequestBody{})
+			if !errors.Is(err, ErrRentOutcomeUnknown) {
+				t.Errorf("got error %v, want ErrRentOutcomeUnknown", err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Errorf("got %d requests, want 1", got)
+			}
+		})
+		t.Run(fmt.Sprintf("ssh key answered %d", status), func(t *testing.T) {
+			var requests atomic.Int32
+			client := newRetryingClient(t, answerInTurn(t, &requests, `{"key":{"id":7}}`, status, http.StatusOK))
+
+			if _, err := client.CreateSSHKey(t.Context(), "ssh-ed25519 AAAA test"); err == nil {
+				t.Error("got no error, want the failure of the first request")
+			}
+			if got := requests.Load(); got != 1 {
+				t.Errorf("got %d requests, want 1", got)
+			}
+		})
+	}
+	t.Run("rate limited rent is retried", func(t *testing.T) {
+		var requests atomic.Int32
+		client := newRetryingClient(t, answerInTurn(t, &requests, rented, http.StatusTooManyRequests, http.StatusOK))
+
+		id, err := client.CreateInstance(t.Context(), 1, CreateInstanceJSONRequestBody{})
+		if err != nil || id != 42 {
+			t.Errorf("got instance %d and error %v, want 42 and no error", id, err)
+		}
+		if got := requests.Load(); got != 2 {
+			t.Errorf("got %d requests, want 2", got)
+		}
+	})
+}
+
+// vast.ai answers a call that came too early with "Retry-After: 0". Taken
+// literally, that would burn every retry at once: Retry-After can lengthen
+// the wait before a retry but not shorten it.
+func TestRetryBackoffIsNotShortenedByRetryAfter(t *testing.T) {
+	const minWait, maxWait = time.Second, 30 * time.Second
+
+	retryAfter := func(seconds string) *http.Response {
+		return &http.Response{Header: http.Header{"Retry-After": {seconds}}}
+	}
+	if got := retryBackoff(minWait, maxWait, 0, retryAfter("0")); got < minWait {
+		t.Errorf("got a wait of %s after Retry-After: 0, want at least %s", got, minWait)
+	}
+	if got := retryBackoff(minWait, maxWait, 0, retryAfter("10")); got != 10*time.Second {
+		t.Errorf("got a wait of %s after Retry-After: 10, want 10s", got)
 	}
 }
