@@ -298,12 +298,22 @@ func (c *Client) WaitForIntendedStatus(ctx context.Context, instanceID int64, in
 	defer ticker.Stop()
 
 	var last *Instance
+	// context.Cause names the timeout that expired, if the caller set one.
+	expired := func() error {
+		lastStatus := "none seen"
+		if last != nil {
+			lastStatus = strconv.Quote(last.ActualStatus.GetOrEmpty())
+		}
+		return fmt.Errorf("waiting for instance %d to reach intended status %q, last actual status %s: %w", instanceID, intendedStatus, lastStatus, context.Cause(ctx))
+	}
 	for {
 		inst, err := c.ShowInstance(ctx, instanceID)
 		switch {
 		case hasStatus(err, http.StatusTooManyRequests):
 		case errors.Is(err, ErrNotFound) && intendedStatus == IntendedStatusGone:
 			return last, nil
+		case err != nil && ctx.Err() != nil:
+			return last, expired()
 		case err != nil:
 			return last, err
 		case intendedStatus == IntendedStatusGone:
@@ -331,7 +341,7 @@ func (c *Client) WaitForIntendedStatus(ctx context.Context, instanceID int64, in
 
 		select {
 		case <-ctx.Done():
-			return last, fmt.Errorf("waiting for instance %d to reach intended status %q: %w", instanceID, intendedStatus, ctx.Err())
+			return last, expired()
 		case <-ticker.C:
 		}
 	}
