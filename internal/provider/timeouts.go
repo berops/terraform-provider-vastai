@@ -4,41 +4,65 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
+	"regexp"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // Default timeouts of every resource, used for whatever its `timeouts` block
 // leaves unset. They are sized for the slowest operation any resource has, so
-// that a new resource can use them as they are.
-const (
+// that a new resource can use them as they are. Variables only so that tests
+// can shorten them: the block itself accepts nothing below a minute.
+var (
 	defaultCreateTimeout = 25 * time.Minute
 	defaultReadTimeout   = 5 * time.Minute
 	defaultUpdateTimeout = 15 * time.Minute
 	defaultDeleteTimeout = 10 * time.Minute
 )
 
+// wholeMinutes is the only form a timeout may take, e.g. "45m".
+var wholeMinutes = regexp.MustCompile(`^[1-9][0-9]*m$`)
+
 // timeoutsBlock builds the `timeouts` block, which is the same for every
-// resource. Only what the provider does with a half-created resource differs,
-// and onCreateTimeout documents that.
-func timeoutsBlock(ctx context.Context, onCreateTimeout string) schema.Block {
-	describe := func(d time.Duration, extra string) string {
-		return fmt.Sprintf("Duration such as `90s`, `45m` or `1h30m`. Defaults to `%s`.%s", shortDuration(d), extra)
+// resource. A timed out operation always fails and leaves what exists in
+// state, the provider never removes a resource on its own.
+//
+// The block is built here rather than with timeouts.Block, which accepts any
+// Go duration, to restrict the values to minutes. It keeps the library's type,
+// so models still read it with timeouts.Value.
+func timeoutsBlock() schema.Block {
+	attribute := func(d time.Duration, onTimeout string) schema.Attribute {
+		return schema.StringAttribute{
+			Optional: true,
+			MarkdownDescription: fmt.Sprintf("Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. "+
+				"Defaults to `%s`. %s", shortDuration(d), onTimeout),
+			Validators: []validator.String{
+				stringvalidator.RegexMatches(wholeMinutes, "must be a whole number of minutes followed by `m`, such as `45m`"),
+			},
+		}
 	}
-	return timeouts.Block(ctx, timeouts.Opts{
-		Create:            true,
-		Read:              true,
-		Update:            true,
-		Delete:            true,
-		CreateDescription: describe(defaultCreateTimeout, " "+onCreateTimeout),
-		ReadDescription:   describe(defaultReadTimeout, ""),
-		UpdateDescription: describe(defaultUpdateTimeout, " A timed out update fails and leaves the resource in place."),
-		DeleteDescription: describe(defaultDeleteTimeout, " A timed out delete fails and keeps the resource in state, so the next apply retries it. "+
+	attributes := map[string]schema.Attribute{
+		"create": attribute(defaultCreateTimeout, "A timed out create fails and keeps what was created in state as tainted, "+
+			"so the next apply replaces it and a destroy removes it. Until then it stays provisioned."),
+		"read":   attribute(defaultReadTimeout, "A timed out read fails and leaves the state unchanged."),
+		"update": attribute(defaultUpdateTimeout, "A timed out update fails and leaves the resource in place."),
+		"delete": attribute(defaultDeleteTimeout, "A timed out delete fails and keeps the resource in state, so the next apply retries it. "+
 			"Only takes effect once it has been applied, Terraform reads it from state."),
-	})
+	}
+	attrTypes := map[string]attr.Type{}
+	for name := range attributes {
+		attrTypes[name] = types.StringType
+	}
+	return schema.SingleNestedBlock{
+		Attributes: attributes,
+		CustomType: timeouts.Type{ObjectType: types.ObjectType{AttrTypes: attrTypes}},
+	}
 }
 
 // timeoutError is the cancellation cause of a context that ran out of its
@@ -53,17 +77,13 @@ func (e *timeoutError) Error() string {
 	return fmt.Sprintf("%s timeout of %s reached", e.operation, shortDuration(e.timeout))
 }
 
-// shortDuration formats d without the zero units time.Duration appends, so
-// 30m rather than 30m0s.
+// shortDuration formats d the way the block takes it, 90m rather than
+// 1h30m0s. Only the shortened timeouts of tests are not whole minutes.
 func shortDuration(d time.Duration) string {
-	s := d.String()
-	if strings.HasSuffix(s, "m0s") {
-		s = strings.TrimSuffix(s, "0s")
+	if d%time.Minute != 0 {
+		return d.String()
 	}
-	if strings.HasSuffix(s, "h0m") {
-		s = strings.TrimSuffix(s, "0m")
-	}
-	return s
+	return fmt.Sprintf("%dm", d/time.Minute)
 }
 
 // withTimeout bounds ctx by the timeout of the named CRUD operation.

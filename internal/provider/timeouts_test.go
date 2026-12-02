@@ -25,8 +25,6 @@ type fakeVastAPI struct {
 
 	// instanceStatus is the actual_status every instance reports.
 	instanceStatus string
-	// failDestroys is how many destroy requests fail before one succeeds.
-	failDestroys int
 	// createSSHKeyDelay delays the response to registering a key.
 	createSSHKeyDelay time.Duration
 
@@ -79,6 +77,12 @@ func (f *fakeVastAPI) get(read func() int) int {
 	return read()
 }
 
+func (f *fakeVastAPI) set(write func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	write()
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -114,11 +118,6 @@ func (f *fakeVastAPI) manageInstance(w http.ResponseWriter, _ *http.Request) {
 
 func (f *fakeVastAPI) destroyInstance(w http.ResponseWriter, r *http.Request) {
 	f.destroyCalls++
-	if f.failDestroys > 0 {
-		f.failDestroys--
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "msg": "host unreachable"})
-		return
-	}
 	delete(f.instances, pathID(r))
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
@@ -155,6 +154,15 @@ func (f *fakeVastAPI) deleteSSHKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
+// shortenCreateTimeout lowers the default create timeout for the test. The
+// timeouts block takes whole minutes only, too long to wait for in a test.
+func shortenCreateTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := defaultCreateTimeout
+	defaultCreateTimeout = d
+	t.Cleanup(func() { defaultCreateTimeout = old })
+}
+
 func fakeInstanceConfig(timeouts string) string {
 	return fmt.Sprintf(
 		`resource "vastai_instance" "test" {
@@ -172,51 +180,44 @@ func fakeSSHKeyConfig(timeouts string) string {
 		}`, timeouts)
 }
 
-// A create that times out destroys the instance it rented and leaves nothing
-// in state.
-func TestAccInstanceResourceCreateTimeoutDestroysInstance(t *testing.T) {
+// A create that times out fails but keeps the rented instance in state as
+// tainted, so the next apply replaces it and nothing is left behind untracked.
+func TestAccInstanceResourceCreateTimeoutTaintsInstance(t *testing.T) {
 	api := newFakeVastAPI(t)
 	api.instanceStatus = "loading" // never becomes ready
+	shortenCreateTimeout(t, time.Second)
 
+	config := fakeInstanceConfig("")
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		Steps: []resource.TestStep{{
-			Config:      fakeInstanceConfig(`timeouts { create = "1s" }`),
-			ExpectError: regexp.MustCompile(`(?s)Timed out creating instance.*create timeout of 1s reached.*was destroyed`),
-		}},
+		Steps: []resource.TestStep{
+			{
+				Config:      config,
+				ExpectError: regexp.MustCompile(`(?s)create timeout of 1s reached.*kept in\s+state\s+as\s+tainted`),
+			},
+			{
+				PreConfig: func() {
+					// The provider must not have destroyed anything on its own.
+					if calls := api.get(func() int { return api.destroyCalls }); calls != 0 {
+						t.Errorf("got %d destroy requests after the create timed out, want 0", calls)
+					}
+					api.set(func() { api.instanceStatus = "running" })
+				},
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(testAccInstanceResourceName, plancheck.ResourceActionReplace)},
+				},
+			},
+		},
 	})
 
-	if left := api.get(func() int { return len(api.instances) }); left != 0 {
-		t.Errorf("%d instance(s) left rented after the create timed out", left)
-	}
-	// One destroy, from the cleanup. A second one would mean the instance was
-	// still in state and the post-test destroy had to remove it.
-	if calls := api.get(func() int { return api.destroyCalls }); calls != 1 {
-		t.Errorf("got %d destroy requests, want 1", calls)
-	}
-}
-
-// When the cleanup after a timed out create fails, the instance stays in
-// state so that the next destroy still removes it.
-func TestAccInstanceResourceCreateTimeoutKeepsInstanceInStateWhenDestroyFails(t *testing.T) {
-	api := newFakeVastAPI(t)
-	api.instanceStatus = "loading"
-	api.failDestroys = 1
-
-	resource.Test(t, resource.TestCase{
-		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		Steps: []resource.TestStep{{
-			Config:      fakeInstanceConfig(`timeouts { create = "1s" }`),
-			ExpectError: regexp.MustCompile(`(?s)Timed out creating instance, and destroying it failed.*host unreachable.*kept in\s+state`),
-		}},
-	})
-
-	// The failed cleanup plus the post-test destroy of the tracked instance.
+	// The replacement destroyed the timed out instance, the post-test destroy
+	// the one that replaced it.
 	if calls := api.get(func() int { return api.destroyCalls }); calls != 2 {
 		t.Errorf("got %d destroy requests, want 2", calls)
 	}
 	if left := api.get(func() int { return len(api.instances) }); left != 0 {
-		t.Errorf("%d instance(s) left rented after the post-test destroy", left)
+		t.Errorf("%d instance(s) left rented after destroy", left)
 	}
 }
 
@@ -263,26 +264,44 @@ func TestAccInstanceResourceTimeoutsBlock(t *testing.T) {
 	}
 }
 
-// A create that times out deletes the key the API registered in the meantime
-// and leaves nothing in state.
-func TestAccSshKeyResourceCreateTimeoutDeletesKey(t *testing.T) {
+// A create that times out fails but keeps the key the API registered in the
+// meantime in state as tainted, so the next apply replaces it.
+func TestAccSshKeyResourceCreateTimeoutTaintsKey(t *testing.T) {
 	api := newFakeVastAPI(t)
 	api.createSSHKeyDelay = 200 * time.Millisecond
+	shortenCreateTimeout(t, 10*time.Millisecond)
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		Steps: []resource.TestStep{{
-			Config:      fakeSSHKeyConfig(`timeouts { create = "10ms" }`),
-			ExpectError: regexp.MustCompile(`(?s)Timed out creating SSH key.*create timeout of 10ms reached.*was deleted`),
-		}},
+		Steps: []resource.TestStep{
+			{
+				Config:      fakeSSHKeyConfig(""),
+				ExpectError: regexp.MustCompile(`(?s)Timed out creating SSH key.*create timeout of 10ms reached.*kept in\s+state\s+as\s+tainted`),
+			},
+			{
+				PreConfig: func() {
+					// The provider must not have deleted anything on its own.
+					if calls := api.get(func() int { return api.deleteSSHKeyCalls }); calls != 0 {
+						t.Errorf("got %d delete requests after the create timed out, want 0", calls)
+					}
+				},
+				// The API is still slower than the shortened default, so this
+				// only succeeds if the configured timeout overrides it.
+				Config: fakeSSHKeyConfig(`timeouts { create = "1m" }`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(testAccSshKeyResourceName, plancheck.ResourceActionReplace)},
+				},
+			},
+		},
 	})
 
-	if left := api.get(func() int { return len(api.sshKeys) }); left != 0 {
-		t.Errorf("%d SSH key(s) left registered after the create timed out", left)
+	// The replacement deleted the timed out key, the post-test destroy the
+	// one that replaced it.
+	if calls := api.get(func() int { return api.deleteSSHKeyCalls }); calls != 2 {
+		t.Errorf("got %d delete requests, want 2", calls)
 	}
-	// One delete, from the cleanup; see the instance test.
-	if calls := api.get(func() int { return api.deleteSSHKeyCalls }); calls != 1 {
-		t.Errorf("got %d delete requests, want 1", calls)
+	if left := api.get(func() int { return len(api.sshKeys) }); left != 0 {
+		t.Errorf("%d SSH key(s) left registered after destroy", left)
 	}
 }
 
@@ -318,4 +337,26 @@ func TestAccSshKeyResourceTimeoutsBlock(t *testing.T) {
 	if left := api.get(func() int { return len(api.sshKeys) }); left != 0 {
 		t.Errorf("%d SSH key(s) left registered after destroy", left)
 	}
+}
+
+// Timeouts are whole minutes only, every other duration is rejected at plan
+// time for both resources.
+func TestAccTimeoutsAcceptOnlyMinutes(t *testing.T) {
+	newFakeVastAPI(t)
+
+	var steps []resource.TestStep
+	for _, config := range []func(string) string{fakeInstanceConfig, fakeSSHKeyConfig} {
+		for _, value := range []string{"90s", "1h", "1h30m", "1m30s", "0m", "1.5m", "45"} {
+			steps = append(steps, resource.TestStep{
+				Config:      config(fmt.Sprintf(`timeouts { create = %q }`, value)),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`must be a whole number of\s+minutes`),
+			})
+		}
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps:                    steps,
+	})
 }
