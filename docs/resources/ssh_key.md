@@ -26,8 +26,22 @@ resource "vastai_ssh_key" "my_key" {
 
 - `public_key` (String) SSH public key, in OpenSSH format.
 
+### Optional
+
+- `timeouts` (Block, Optional) (see [below for nested schema](#nestedblock--timeouts))
+
 ### Read-Only
 
 - `created_at` (String) Time the key was registered, in RFC 3339 format.
 - `id` (Number) ID of the SSH key.
 - `user_id` (Number) ID of the Vast.ai user that owns the key.
+
+<a id="nestedblock--timeouts"></a>
+### Nested Schema for `timeouts`
+
+Optional:
+
+- `create` (String) Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. Defaults to `25m`. A timed out create fails and keeps what was created in state as tainted, so the next apply replaces it and a destroy removes it. Until then it stays provisioned.
+- `delete` (String) Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. Defaults to `10m`. A timed out delete fails and keeps the resource in state, so the next apply retries it. Only takes effect once it has been applied, Terraform reads it from state.
+- `read` (String) Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. Defaults to `5m`. A timed out read fails and leaves the state unchanged.
+- `update` (String) Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. Defaults to `15m`. A timed out update fails and leaves the resource in place.

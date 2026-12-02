@@ -41,6 +41,13 @@ resource "vastai_instance" "gpu" {
 
     order = [["dph_total", "asc"]]
   }
+
+  # Optional. If the instance is not running within the create timeout, the
+  # apply fails and the instance is tainted, so the next apply replaces it.
+  timeouts {
+    create = "45m"
+    delete = "15m"
+  }
 }
 
 # Or rent a specific offer.
@@ -76,6 +83,7 @@ resource "vastai_instance" "pinned" {
 - `search_offer` (Block, Optional) Search the marketplace for an offer at create time instead of naming one with `offer_id`. Every filter is an object of operators as in the Vast.ai API, e.g. `reliability = { gte = 0.98 }`. Number filters accept `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in` and `notin`, string filters `eq`, `neq`, `in` and `notin`, and boolean filters `eq` and `neq`. The provider rents the first available offer from the returned list, sorted by `order`; the rented one is stored in `offer_id`. Changing the criteria forces a new instance. (see [below for nested schema](#nestedblock--search_offer))
 - `target_state` (String) Desired state of the instance, `running` (the default) or `stopped`.
 - `template_hash_id` (String) Hash ID of a template to use as base configuration.
+- `timeouts` (Block, Optional) (see [below for nested schema](#nestedblock--timeouts))
 - `use_jupyter_lab` (Boolean) Launch the instance with Jupyter Lab instead of Jupyter Notebook.
 - `user` (String) User to use with `docker create`. Breaks some images.
 - `vm` (Boolean) Whether this is a VM instance rather than a Docker instance. Requires an SSH key on the account before creation.
@@ -822,6 +830,17 @@ Optional:
 - `eq` (Boolean)
 - `neq` (Boolean)
 
+
+
+<a id="nestedblock--timeouts"></a>
+### Nested Schema for `timeouts`
+
+Optional:
+
+- `create` (String) Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. Defaults to `25m`. A timed out create fails and keeps what was created in state as tainted, so the next apply replaces it and a destroy removes it. Until then it stays provisioned.
+- `delete` (String) Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. Defaults to `10m`. A timed out delete fails and keeps the resource in state, so the next apply retries it. Only takes effect once it has been applied, Terraform reads it from state.
+- `read` (String) Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. Defaults to `5m`. A timed out read fails and leaves the state unchanged.
+- `update` (String) Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. Defaults to `15m`. A timed out update fails and leaves the resource in place.
 
 
 <a id="nestedatt--volume_info"></a>
