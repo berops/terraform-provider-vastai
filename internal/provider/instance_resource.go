@@ -8,6 +8,7 @@ import (
 	"strings"
 	"terraform-provider-vastai/internal/vastai"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -88,6 +89,8 @@ type instanceResourceModel struct {
 	Geolocation  types.String  `tfsdk:"geolocation"`
 	DPHTotal     types.Float64 `tfsdk:"dph_total"`
 	StartDate    types.Float64 `tfsdk:"start_date"`
+
+	Timeouts timeouts.Value `tfsdk:"timeouts"`
 }
 
 // volumeInfoModel describes the volume_info nested object.
@@ -258,6 +261,7 @@ func (r *instanceResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 		MarkdownDescription: "Rents a Vast.ai instance, either from a specific offer (`offer_id`) or from the offers matching a `search_offer` block. With `search_offer`, the provider rents the first available offer from the returned list, so the `order` attribute decides which offer wins.",
 		Blocks: map[string]schema.Block{
 			"search_offer": searchOfferBlock(),
+			"timeouts":     timeoutsBlock(),
 		},
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{
@@ -581,9 +585,19 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 
 	reqBody, diags := model.toCreateInstanceRequest(ctx)
 	resp.Diagnostics.Append(diags...)
+	createTimeout, diags := model.Timeouts.Create(ctx, defaultCreateTimeout)
+	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	// opCtx carries the create timeout. The rent request itself runs on ctx:
+	// cut off half way, it could leave an instance rented whose ID the
+	// provider never learned and so could not record in state. It is bounded
+	// by the HTTP client's own timeout instead, and the wait below fails
+	// right away if the create timeout has passed by then.
+	opCtx, cancel := withTimeout(ctx, "create", createTimeout)
+	defer cancel()
 
 	var err error
 	offerID := model.OfferID.ValueInt64()
@@ -591,24 +605,27 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	if model.SearchOffer.IsNull() {
 		instanceID, err = r.client.CreateInstance(ctx, offerID, reqBody)
 	} else {
-		offerID, instanceID, err = r.rentMatchingOffer(ctx, model.SearchOffer, reqBody)
+		offerID, instanceID, err = r.rentMatchingOffer(ctx, opCtx, model.SearchOffer, reqBody)
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating an instance", err.Error())
+		resp.Diagnostics.AddError("Error creating an instance", errDetail(opCtx, err))
 		return
 	}
 
 	// The instance is rented and billing from this point on. Record its ID
-	// before anything else can fail, so that a failed apply still tracks it
-	// and the next plan destroys it instead of leaving it running.
+	// before anything else can fail, a create timeout included, so that a
+	// failed apply still tracks it as tainted and the next apply replaces it
+	// instead of leaving it running.
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), instanceID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("offer_id"), offerID)...)
 	model.OfferID = types.Int64Value(offerID)
 
 	terminalActualStatuses := []string{vastai.ActualStatusExited, vastai.ActualStatusUnknown, vastai.ActualStatusOffline}
-	createdInstance, err := r.client.WaitForIntendedStatus(ctx, instanceID, model.TargetState.ValueString(), terminalActualStatuses)
+	createdInstance, err := r.client.WaitForIntendedStatus(opCtx, instanceID, model.TargetState.ValueString(), terminalActualStatuses)
 	if err != nil {
-		resp.Diagnostics.AddError("Error waiting for instance to become ready", err.Error())
+		resp.Diagnostics.AddError("Error waiting for instance to become ready", fmt.Sprintf(
+			"%s.\n\nInstance %d stays rented and is kept in state as tainted: the next apply replaces it, or run destroy to remove it.",
+			err, instanceID))
 		return
 	}
 
@@ -620,6 +637,17 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
 
+// destroyAndWait destroys the instance and waits until the API no longer knows
+// it. Destruction is asynchronous and can fail server-side after the request
+// was accepted, while the instance keeps billing.
+func (r *instanceResource) destroyAndWait(ctx context.Context, instanceID int64) error {
+	if err := r.client.DestroyInstance(ctx, instanceID); err != nil {
+		return err
+	}
+	_, err := r.client.WaitForIntendedStatus(ctx, instanceID, vastai.IntendedStatusGone, nil)
+	return err
+}
+
 func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var model instanceResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &model)...)
@@ -627,13 +655,21 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 		return
 	}
 
+	readTimeout, diags := model.Timeouts.Read(ctx, defaultReadTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := withTimeout(ctx, "read", readTimeout)
+	defer cancel()
+
 	inst, err := r.client.ShowInstance(ctx, model.InstanceID.ValueInt64())
 	if errors.Is(err, vastai.ErrNotFound) {
 		resp.State.RemoveResource(ctx)
 		return
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Error reading instance", err.Error())
+		resp.Diagnostics.AddError("Error reading instance", errDetail(ctx, err))
 		return
 	}
 
@@ -655,23 +691,45 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 
+	updateTimeout, diags := planModel.Timeouts.Update(ctx, defaultUpdateTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// A timed out update leaves the instance as it is: it was there before
+	// the update, and destroying it would throw away the user's disk.
+	ctx, cancel := withTimeout(ctx, "update", updateTimeout)
+	defer cancel()
+
 	instanceID := stateModel.InstanceID.ValueInt64()
 
-	body := vastai.ManageInstanceJSONRequestBody{
-		Label: planModel.Label.ValueStringPointer(),
-		State: enumPtr[vastai.ManageInstanceJSONBodyState](planModel.TargetState),
-	}
+	var inst *vastai.Instance
+	if planModel.Label.Equal(stateModel.Label) && planModel.TargetState.Equal(stateModel.TargetState) {
+		// Nothing to change on the instance: an edit of the timeouts block
+		// alone also lands here. Only refresh the computed attributes.
+		var err error
+		if inst, err = r.client.ShowInstance(ctx, instanceID); err != nil {
+			resp.Diagnostics.AddError("Error reading instance", errDetail(ctx, err))
+			return
+		}
+	} else {
+		body := vastai.ManageInstanceJSONRequestBody{
+			Label: planModel.Label.ValueStringPointer(),
+			State: enumPtr[vastai.ManageInstanceJSONBodyState](planModel.TargetState),
+		}
 
-	if err := r.client.ManageInstance(ctx, instanceID, body); err != nil {
-		resp.Diagnostics.AddError("Error updating instance", err.Error())
-		return
-	}
+		if err := r.client.ManageInstance(ctx, instanceID, body); err != nil {
+			resp.Diagnostics.AddError("Error updating instance", errDetail(ctx, err))
+			return
+		}
 
-	terminalActualStatuses := []string{vastai.ActualStatusUnknown, vastai.ActualStatusOffline}
-	inst, err := r.client.WaitForIntendedStatus(ctx, instanceID, planModel.TargetState.ValueString(), terminalActualStatuses)
-	if err != nil {
-		resp.Diagnostics.AddError("Error waiting for instance after update", err.Error())
-		return
+		terminalActualStatuses := []string{vastai.ActualStatusUnknown, vastai.ActualStatusOffline}
+		var err error
+		inst, err = r.client.WaitForIntendedStatus(ctx, instanceID, planModel.TargetState.ValueString(), terminalActualStatuses)
+		if err != nil {
+			resp.Diagnostics.AddError("Error waiting for instance after update", err.Error())
+			return
+		}
 	}
 
 	resp.Diagnostics.Append(planModel.applyInstance(ctx, inst)...)
@@ -689,17 +747,19 @@ func (r *instanceResource) Delete(ctx context.Context, req resource.DeleteReques
 		return
 	}
 
-	instanceID := model.InstanceID.ValueInt64()
-	if err := r.client.DestroyInstance(ctx, instanceID); err != nil {
-		resp.Diagnostics.AddError("Error destroying instance", err.Error())
+	deleteTimeout, diags := model.Timeouts.Delete(ctx, defaultDeleteTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	ctx, cancel := withTimeout(ctx, "delete", deleteTimeout)
+	defer cancel()
 
-	// Destruction is asynchronous. Keep the resource in state until the API
-	// no longer knows the instance, so a destroy that fails server-side is
-	// not silently forgotten while it keeps billing.
-	if _, err := r.client.WaitForIntendedStatus(ctx, instanceID, vastai.IntendedStatusGone, nil); err != nil {
-		resp.Diagnostics.AddError("Error waiting for instance to be destroyed", err.Error())
+	// On any error, a timeout included, the resource stays in state, so an
+	// instance that is not confirmed gone is not silently forgotten while it
+	// keeps billing.
+	if err := r.destroyAndWait(ctx, model.InstanceID.ValueInt64()); err != nil {
+		resp.Diagnostics.AddError("Error destroying instance", errDetail(ctx, err))
 		return
 	}
 }

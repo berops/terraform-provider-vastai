@@ -223,9 +223,13 @@ func toGo(v attr.Value) any {
 // rentMatchingOffer searches for offers and rents the first one that is still
 // available. Offers vanish as soon as anyone rents them, so a candidate that
 // is gone by the time we get to it is skipped, not treated as an error.
-func (r *instanceResource) rentMatchingOffer(ctx context.Context, block types.Object, body vastai.CreateInstanceJSONRequestBody) (offerID, instanceID int64, err error) {
+//
+// opCtx carries the create timeout. It bounds the search and stops the loop
+// between offers, but each rent request runs on ctx so that the timeout cannot
+// cut it off half way, see Create.
+func (r *instanceResource) rentMatchingOffer(ctx, opCtx context.Context, block types.Object, body vastai.CreateInstanceJSONRequestBody) (offerID, instanceID int64, err error) {
 	query := searchOfferQuery(block)
-	offers, err := r.client.SearchOffers(ctx, query)
+	offers, err := r.client.SearchOffers(opCtx, query)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -234,6 +238,9 @@ func (r *instanceResource) rentMatchingOffer(ctx context.Context, block types.Ob
 	}
 
 	for _, offer := range offers {
+		if opCtx.Err() != nil {
+			return 0, 0, fmt.Errorf("renting an offer: %w", context.Cause(opCtx))
+		}
 		tflog.Info(ctx, "renting offer", map[string]any{
 			"offer_id": offer.OfferID, "gpu": offer.GPUName, "num_gpus": offer.NumGPUs,
 			"dph_total": offer.DPHTotal, "geolocation": offer.Geolocation,
