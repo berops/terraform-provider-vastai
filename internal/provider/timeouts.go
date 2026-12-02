@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/helpers/validatordiag"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -26,8 +26,37 @@ var (
 	defaultDeleteTimeout = 10 * time.Minute
 )
 
+// maxTimeout is the longest timeout the `timeouts` block accepts.
+const maxTimeout = 300 * time.Minute
+
 // wholeMinutes is the only form a timeout may take, e.g. "45m".
-var wholeMinutes = regexp.MustCompile(`^[1-9][0-9]*m$`)
+var wholeMinutes = regexp.MustCompile(`^[1-9][0-9]{0,2}m$`)
+
+// minutesValidator accepts whole minutes from 1m to maxTimeout. Anything it
+// lets through must also parse wherever it is read back from state, or every
+// later Read and Delete of the resource would fail on it.
+type minutesValidator struct{}
+
+func (minutesValidator) Description(context.Context) string {
+	return fmt.Sprintf("must be a whole number of minutes from `1m` to `%s`, such as `45m`", shortDuration(maxTimeout))
+}
+
+func (v minutesValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v minutesValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	value := req.ConfigValue.ValueString()
+	if wholeMinutes.MatchString(value) {
+		if d, err := time.ParseDuration(value); err == nil && d <= maxTimeout {
+			return
+		}
+	}
+	resp.Diagnostics.Append(validatordiag.InvalidAttributeValueMatchDiagnostic(req.Path, v.Description(ctx), value))
+}
 
 // timeoutsBlock builds the `timeouts` block, which is the same for every
 // resource. A timed out operation always fails and leaves what exists in
@@ -40,11 +69,9 @@ func timeoutsBlock() schema.Block {
 	attribute := func(d time.Duration, onTimeout string) schema.Attribute {
 		return schema.StringAttribute{
 			Optional: true,
-			MarkdownDescription: fmt.Sprintf("Whole number of minutes followed by `m`, such as `45m` or `90m`; other units are not accepted. "+
-				"Defaults to `%s`. %s", shortDuration(d), onTimeout),
-			Validators: []validator.String{
-				stringvalidator.RegexMatches(wholeMinutes, "must be a whole number of minutes followed by `m`, such as `45m`"),
-			},
+			MarkdownDescription: fmt.Sprintf("Whole number of minutes from `1m` to `%s`, such as `45m` or `90m`; other units are not accepted. "+
+				"Defaults to `%s`. %s", shortDuration(maxTimeout), shortDuration(d), onTimeout),
+			Validators: []validator.String{minutesValidator{}},
 		}
 	}
 	attributes := map[string]schema.Attribute{

@@ -27,6 +27,8 @@ type fakeVastAPI struct {
 	instanceStatus string
 	// createSSHKeyDelay delays the response to registering a key.
 	createSSHKeyDelay time.Duration
+	// destroyDelay delays the response to destroying an instance.
+	destroyDelay time.Duration
 
 	nextID    int
 	instances map[int]bool
@@ -118,6 +120,7 @@ func (f *fakeVastAPI) manageInstance(w http.ResponseWriter, _ *http.Request) {
 
 func (f *fakeVastAPI) destroyInstance(w http.ResponseWriter, r *http.Request) {
 	f.destroyCalls++
+	time.Sleep(f.destroyDelay)
 	delete(f.instances, pathID(r))
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
@@ -154,13 +157,13 @@ func (f *fakeVastAPI) deleteSSHKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
-// shortenCreateTimeout lowers the default create timeout for the test. The
+// shortenTimeout lowers one of the default timeouts for the test. The
 // timeouts block takes whole minutes only, too long to wait for in a test.
-func shortenCreateTimeout(t *testing.T, d time.Duration) {
+func shortenTimeout(t *testing.T, timeout *time.Duration, d time.Duration) {
 	t.Helper()
-	old := defaultCreateTimeout
-	defaultCreateTimeout = d
-	t.Cleanup(func() { defaultCreateTimeout = old })
+	old := *timeout
+	*timeout = d
+	t.Cleanup(func() { *timeout = old })
 }
 
 func fakeInstanceConfig(timeouts string) string {
@@ -185,7 +188,7 @@ func fakeSSHKeyConfig(timeouts string) string {
 func TestAccInstanceResourceCreateTimeoutTaintsInstance(t *testing.T) {
 	api := newFakeVastAPI(t)
 	api.instanceStatus = "loading" // never becomes ready
-	shortenCreateTimeout(t, time.Second)
+	shortenTimeout(t, &defaultCreateTimeout, time.Second)
 
 	config := fakeInstanceConfig("")
 	resource.Test(t, resource.TestCase{
@@ -221,6 +224,42 @@ func TestAccInstanceResourceCreateTimeoutTaintsInstance(t *testing.T) {
 	}
 }
 
+// The configured timeouts survive a failed create: the instance it leaves
+// tainted is destroyed with the configured delete timeout, not the default.
+func TestAccInstanceResourceTaintedInstanceKeepsTimeouts(t *testing.T) {
+	api := newFakeVastAPI(t)
+	api.instanceStatus = "loading" // never becomes ready
+	api.destroyDelay = 100 * time.Millisecond
+	shortenTimeout(t, &defaultCreateTimeout, time.Second)
+	// Too short for the destroy request, so the destroy only succeeds with
+	// the configured timeout.
+	shortenTimeout(t, &defaultDeleteTimeout, time.Millisecond)
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      fakeInstanceConfig(`timeouts { delete = "1m" }`),
+				ExpectError: regexp.MustCompile(`create timeout of 1s reached`),
+			},
+			{
+				PreConfig: func() { api.set(func() { api.instanceStatus = "running" }) },
+				Config: fakeInstanceConfig(`timeouts {
+				  create = "1m"
+				  delete = "1m"
+				}`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(testAccInstanceResourceName, plancheck.ResourceActionReplace)},
+				},
+			},
+		},
+	})
+
+	if left := api.get(func() int { return len(api.instances) }); left != 0 {
+		t.Errorf("%d instance(s) left rented after destroy", left)
+	}
+}
+
 // The timeouts block applies cleanly, and editing it alone updates in place
 // without touching the instance.
 func TestAccInstanceResourceTimeoutsBlock(t *testing.T) {
@@ -237,7 +276,7 @@ func TestAccInstanceResourceTimeoutsBlock(t *testing.T) {
 			},
 			{
 				Config: fakeInstanceConfig(`timeouts {
-				  create = "40m"
+				  create = "300m"
 				  read   = "1m"
 				  update = "10m"
 				  delete = "5m"
@@ -269,7 +308,7 @@ func TestAccInstanceResourceTimeoutsBlock(t *testing.T) {
 func TestAccSshKeyResourceCreateTimeoutTaintsKey(t *testing.T) {
 	api := newFakeVastAPI(t)
 	api.createSSHKeyDelay = 200 * time.Millisecond
-	shortenCreateTimeout(t, 10*time.Millisecond)
+	shortenTimeout(t, &defaultCreateTimeout, 10*time.Millisecond)
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -346,7 +385,7 @@ func TestAccTimeoutsAcceptOnlyMinutes(t *testing.T) {
 
 	var steps []resource.TestStep
 	for _, config := range []func(string) string{fakeInstanceConfig, fakeSSHKeyConfig} {
-		for _, value := range []string{"90s", "1h", "1h30m", "1m30s", "0m", "1.5m", "45"} {
+		for _, value := range []string{"90s", "1h", "1h30m", "1m30s", "0m", "1.5m", "45", "301m", "1000m", "999999999m"} {
 			steps = append(steps, resource.TestStep{
 				Config:      config(fmt.Sprintf(`timeouts { create = %q }`, value)),
 				PlanOnly:    true,

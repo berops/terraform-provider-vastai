@@ -615,9 +615,12 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	// The instance is rented and billing from this point on. Record its ID
 	// before anything else can fail, a create timeout included, so that a
 	// failed apply still tracks it as tainted and the next apply replaces it
-	// instead of leaving it running.
+	// instead of leaving it running. The timeouts go with it: Read and Delete
+	// take theirs from state, and would otherwise fall back to the defaults
+	// for the tainted instance.
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), instanceID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("offer_id"), offerID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("timeouts"), model.Timeouts)...)
 	model.OfferID = types.Int64Value(offerID)
 
 	terminalActualStatuses := []string{vastai.ActualStatusExited, vastai.ActualStatusUnknown, vastai.ActualStatusOffline}
