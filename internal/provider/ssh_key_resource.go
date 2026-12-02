@@ -7,6 +7,7 @@ import (
 	"terraform-provider-vastai/internal/vastai"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -35,6 +36,8 @@ type sshKeyResourceModel struct {
 	PublicKey types.String `tfsdk:"public_key"`
 	UserID    types.Int64  `tfsdk:"user_id"`
 	CreatedAt types.String `tfsdk:"created_at"`
+
+	Timeouts timeouts.Value `tfsdk:"timeouts"`
 }
 
 func (m *sshKeyResourceModel) applySSHKey(key vastai.SSHKey) {
@@ -50,6 +53,9 @@ func (r *sshKeyResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *sshKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Registers an SSH public key on the Vast.ai account.",
+		Blocks: map[string]schema.Block{
+			"timeouts": timeoutsBlock(),
+		},
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{
 				MarkdownDescription: "ID of the SSH key.",
@@ -114,6 +120,20 @@ func (r *sshKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
+	createTimeout, diags := model.Timeouts.Create(ctx, defaultCreateTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// opCtx carries the create timeout. The request itself runs on ctx: cut
+	// off half way, it could leave a key registered whose ID the provider
+	// never learned and so could not record in state. It is bounded by the
+	// HTTP client's own timeout instead, and the create timeout is checked
+	// once the request is back.
+	opCtx, cancel := withTimeout(ctx, "create", createTimeout)
+	defer cancel()
+
 	key, err := r.client.CreateSSHKey(ctx, model.PublicKey.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Error creating SSH key", err.Error())
@@ -123,6 +143,14 @@ func (r *sshKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 	model.applySSHKey(key)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
+
+	// The key is in state by now, so failing here makes Terraform track it as
+	// tainted rather than lose it.
+	if timedOut(opCtx) {
+		resp.Diagnostics.AddError("Timed out creating SSH key", fmt.Sprintf(
+			"%s.\n\nSSH key %d was registered in the meantime and is kept in state as tainted: the next apply replaces it, or run destroy to remove it.",
+			context.Cause(opCtx), key.ID))
+	}
 }
 
 func (r *sshKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -132,9 +160,17 @@ func (r *sshKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
+	readTimeout, diags := model.Timeouts.Read(ctx, defaultReadTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := withTimeout(ctx, "read", readTimeout)
+	defer cancel()
+
 	keys, err := r.client.ListSSHKeys(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error reading SSH key", err.Error())
+		resp.Diagnostics.AddError("Error reading SSH key", errDetail(ctx, err))
 		return
 	}
 
@@ -164,9 +200,20 @@ func (r *sshKeyResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
-	if err := r.client.UpdateSSHKey(ctx, stateModel.ID.ValueInt64(), planModel.PublicKey.ValueString()); err != nil {
-		resp.Diagnostics.AddError("Error updating SSH key", err.Error())
+	updateTimeout, diags := planModel.Timeouts.Update(ctx, defaultUpdateTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
+	}
+	ctx, cancel := withTimeout(ctx, "update", updateTimeout)
+	defer cancel()
+
+	// A change to the timeouts block alone also lands here and needs no API call.
+	if !planModel.PublicKey.Equal(stateModel.PublicKey) {
+		if err := r.client.UpdateSSHKey(ctx, stateModel.ID.ValueInt64(), planModel.PublicKey.ValueString()); err != nil {
+			resp.Diagnostics.AddError("Error updating SSH key", errDetail(ctx, err))
+			return
+		}
 	}
 
 	// Only the key material changes; the identity and timestamps carry over.
@@ -184,8 +231,16 @@ func (r *sshKeyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 		return
 	}
 
+	deleteTimeout, diags := model.Timeouts.Delete(ctx, defaultDeleteTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := withTimeout(ctx, "delete", deleteTimeout)
+	defer cancel()
+
 	if err := r.client.DeleteSSHKey(ctx, model.ID.ValueInt64()); err != nil {
-		resp.Diagnostics.AddError("Error deleting SSH key", err.Error())
+		resp.Diagnostics.AddError("Error deleting SSH key", errDetail(ctx, err))
 		return
 	}
 }
