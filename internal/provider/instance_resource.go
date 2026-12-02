@@ -8,6 +8,7 @@ import (
 	"strings"
 	"terraform-provider-vastai/internal/vastai"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -32,7 +33,19 @@ var (
 	_ resource.ResourceWithConfigure        = &instanceResource{}
 	_ resource.ResourceWithConfigValidators = &instanceResource{}
 	_ resource.ResourceWithImportState      = &instanceResource{}
+	_ resource.ResourceWithModifyPlan       = &instanceResource{}
 )
+
+// unsettledKey is the private state key that marks an instance whose update
+// the API accepted but which was not seen to reach its target state, because
+// the wait for it failed.
+//
+// Such an update is recorded in state, see Update, so nothing in the config
+// differs from the state any more and the next apply would report "No
+// changes" for an instance that may never have got there. The mark makes
+// ModifyPlan plan an update all the same, which sends the change again and
+// waits again. It is removed once the instance is seen in its target state.
+const unsettledKey = "unsettled"
 
 func NewInstanceResource() resource.Resource {
 	return &instanceResource{}
@@ -88,6 +101,8 @@ type instanceResourceModel struct {
 	Geolocation  types.String  `tfsdk:"geolocation"`
 	DPHTotal     types.Float64 `tfsdk:"dph_total"`
 	StartDate    types.Float64 `tfsdk:"start_date"`
+
+	Timeouts timeouts.Value `tfsdk:"timeouts"`
 }
 
 // volumeInfoModel describes the volume_info nested object.
@@ -258,6 +273,7 @@ func (r *instanceResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 		MarkdownDescription: "Rents a Vast.ai instance, either from a specific offer (`offer_id`) or from the offers matching a `search_offer` block. With `search_offer`, the provider rents the first available offer from the returned list, so the `order` attribute decides which offer wins.",
 		Blocks: map[string]schema.Block{
 			"search_offer": searchOfferBlock(),
+			"timeouts":     timeoutsBlock("create", "read", "update", "delete"),
 		},
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{
@@ -540,6 +556,39 @@ func (r *instanceResource) ConfigValidators(context.Context) []resource.ConfigVa
 	}
 }
 
+// ModifyPlan plans an update for an instance that is marked as unsettled, see
+// unsettledKey, when nothing else would cause one.
+func (r *instanceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	// Neither a create nor a destroy has an update to go back to.
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	unsettled, diags := req.Private.GetKey(ctx, unsettledKey)
+	resp.Diagnostics.Append(diags...)
+	if unsettled == nil {
+		return
+	}
+
+	// An update needs a difference between plan and state. These are the
+	// attributes that any update of an instance leaves to be known after
+	// apply, and that change when it starts or stops. It has to be all of
+	// them: Update takes each from the API, and one that was planned with its
+	// value from state and came back different would fail the apply.
+	for name, unknown := range map[string]attr.Value{
+		"ssh_host":      types.StringUnknown(),
+		"ssh_port":      types.Int64Unknown(),
+		"public_ipaddr": types.StringUnknown(),
+		"ports":         types.MapUnknown(types.Int64Type),
+		"jupyter_token": types.StringUnknown(),
+		"dph_total":     types.Float64Unknown(),
+	} {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(name), unknown)...)
+	}
+	resp.Diagnostics.AddWarning("Instance has not settled after its last update",
+		"The last update of this instance was accepted by the API, but the instance was not seen to reach its target state. "+
+			"An update is planned to send the change again and wait for it.")
+}
+
 // ImportState imports an instance by its ID. The offer it was rented from is
 // not recorded by the API, so offer_id and search_offer stay empty.
 func (r *instanceResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -581,9 +630,19 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 
 	reqBody, diags := model.toCreateInstanceRequest(ctx)
 	resp.Diagnostics.Append(diags...)
+	createTimeout, diags := model.Timeouts.Create(ctx, defaultCreateTimeout)
+	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	// opCtx carries the create timeout. The rent request itself runs on ctx:
+	// cut off half way, it could leave an instance rented whose ID the
+	// provider never learned and so could not record in state. It is bounded
+	// by the HTTP client's own timeout instead, and the wait below fails
+	// right away if the create timeout has passed by then.
+	opCtx, cancel := withTimeout(ctx, "create", createTimeout)
+	defer cancel()
 
 	var err error
 	offerID := model.OfferID.ValueInt64()
@@ -591,7 +650,7 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	if model.SearchOffer.IsNull() {
 		instanceID, err = r.client.CreateInstance(ctx, offerID, reqBody)
 	} else {
-		offerID, instanceID, err = r.rentMatchingOffer(ctx, model.SearchOffer, reqBody)
+		offerID, instanceID, err = r.rentMatchingOffer(ctx, opCtx, model.SearchOffer, reqBody)
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Error creating an instance", err.Error())
@@ -599,16 +658,22 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	}
 
 	// The instance is rented and billing from this point on. Record its ID
-	// before anything else can fail, so that a failed apply still tracks it
-	// and the next plan destroys it instead of leaving it running.
+	// before anything else can fail, a create timeout included, so that a
+	// failed apply still tracks it as tainted and the next apply replaces it
+	// instead of leaving it running. The timeouts go with it: Read and Delete
+	// take theirs from state, and would otherwise fall back to the defaults
+	// for the tainted instance.
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), instanceID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("offer_id"), offerID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("timeouts"), model.Timeouts)...)
 	model.OfferID = types.Int64Value(offerID)
 
 	terminalActualStatuses := []string{vastai.ActualStatusExited, vastai.ActualStatusUnknown, vastai.ActualStatusOffline}
-	createdInstance, err := r.client.WaitForIntendedStatus(ctx, instanceID, model.TargetState.ValueString(), terminalActualStatuses)
+	createdInstance, err := r.client.WaitForIntendedStatus(opCtx, instanceID, model.TargetState.ValueString(), terminalActualStatuses)
 	if err != nil {
-		resp.Diagnostics.AddError("Error waiting for instance to become ready", err.Error())
+		resp.Diagnostics.AddError("Error waiting for instance to become ready", fmt.Sprintf(
+			"%s.\n\nInstance %d stays rented and is kept in state as tainted: the next apply replaces it, or run destroy to remove it.",
+			err, instanceID))
 		return
 	}
 
@@ -620,6 +685,17 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
 
+// destroyAndWait destroys the instance and waits until the API no longer knows
+// it. Destruction is asynchronous and can fail server-side after the request
+// was accepted, while the instance keeps billing.
+func (r *instanceResource) destroyAndWait(ctx context.Context, instanceID int64) error {
+	if err := r.client.DestroyInstance(ctx, instanceID); err != nil {
+		return err
+	}
+	_, err := r.client.WaitForIntendedStatus(ctx, instanceID, vastai.IntendedStatusGone, nil)
+	return err
+}
+
 func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var model instanceResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &model)...)
@@ -627,13 +703,21 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 		return
 	}
 
+	readTimeout, diags := model.Timeouts.Read(ctx, defaultReadTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := withTimeout(ctx, "read", readTimeout)
+	defer cancel()
+
 	inst, err := r.client.ShowInstance(ctx, model.InstanceID.ValueInt64())
 	if errors.Is(err, vastai.ErrNotFound) {
 		resp.State.RemoveResource(ctx)
 		return
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Error reading instance", err.Error())
+		resp.Diagnostics.AddError("Error reading instance", errDetail(ctx, err))
 		return
 	}
 
@@ -641,6 +725,14 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 	resp.Diagnostics.Append(model.applyInstance(ctx, inst)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	// An instance that got to its target state by itself after the wait for
+	// it had failed needs no further update, see unsettledKey.
+	unsettled, diags := req.Private.GetKey(ctx, unsettledKey)
+	resp.Diagnostics.Append(diags...)
+	if unsettled != nil && vastai.ReachedIntendedStatus(inst, model.TargetState.ValueString()) {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, unsettledKey, nil)...)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
@@ -655,23 +747,67 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 
+	updateTimeout, diags := planModel.Timeouts.Update(ctx, defaultUpdateTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// A timed out update leaves the instance in place: it was there before
+	// the update, and destroying it would throw away the user's disk.
+	ctx, cancel := withTimeout(ctx, "update", updateTimeout)
+	defer cancel()
+
 	instanceID := stateModel.InstanceID.ValueInt64()
 
-	body := vastai.ManageInstanceJSONRequestBody{
-		Label: planModel.Label.ValueStringPointer(),
-		State: enumPtr[vastai.ManageInstanceJSONBodyState](planModel.TargetState),
-	}
-
-	if err := r.client.ManageInstance(ctx, instanceID, body); err != nil {
-		resp.Diagnostics.AddError("Error updating instance", err.Error())
+	// An earlier update that was not seen through is sent again, see
+	// unsettledKey. Sending a label and a target state twice is harmless.
+	unsettled, diags := req.Private.GetKey(ctx, unsettledKey)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	terminalActualStatuses := []string{vastai.ActualStatusUnknown, vastai.ActualStatusOffline}
-	inst, err := r.client.WaitForIntendedStatus(ctx, instanceID, planModel.TargetState.ValueString(), terminalActualStatuses)
-	if err != nil {
-		resp.Diagnostics.AddError("Error waiting for instance after update", err.Error())
-		return
+	var inst *vastai.Instance
+	if unsettled == nil && planModel.Label.Equal(stateModel.Label) && planModel.TargetState.Equal(stateModel.TargetState) {
+		// Nothing to change on the instance: an edit of the timeouts block
+		// alone also lands here. Only refresh the computed attributes.
+		var err error
+		if inst, err = r.client.ShowInstance(ctx, instanceID); err != nil {
+			resp.Diagnostics.AddError("Error reading instance", errDetail(ctx, err))
+			return
+		}
+	} else {
+		body := vastai.ManageInstanceJSONRequestBody{
+			Label: planModel.Label.ValueStringPointer(),
+			State: enumPtr[vastai.ManageInstanceJSONBodyState](planModel.TargetState),
+		}
+
+		if err := r.client.ManageInstance(ctx, instanceID, body); err != nil {
+			resp.Diagnostics.AddError("Error updating instance", errDetail(ctx, err))
+			return
+		}
+
+		// The API has accepted the change from here on. Record it before the
+		// wait can fail, a timeout included: with the old values left in
+		// state, going back to them in the config would plan nothing while
+		// the instance had in fact been told to change.
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("label"), planModel.Label)...)
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("target_state"), planModel.TargetState)...)
+		// With the change in state the next apply would have nothing left to
+		// do, so mark the instance until it is seen in its target state.
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, unsettledKey, []byte("true"))...)
+
+		terminalActualStatuses := []string{vastai.ActualStatusUnknown, vastai.ActualStatusOffline}
+		var err error
+		inst, err = r.client.WaitForIntendedStatus(ctx, instanceID, planModel.TargetState.ValueString(), terminalActualStatuses)
+		if err != nil {
+			resp.Diagnostics.AddError("Error waiting for instance after update", fmt.Sprintf(
+				"%s.\n\nThe API accepted the change and it is recorded in state, but instance %d has not settled in its target state yet. "+
+					"The next apply sends the change again and waits for it, unless the instance has settled by then.",
+				err, instanceID))
+			return
+		}
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, unsettledKey, nil)...)
 	}
 
 	resp.Diagnostics.Append(planModel.applyInstance(ctx, inst)...)
@@ -689,17 +825,19 @@ func (r *instanceResource) Delete(ctx context.Context, req resource.DeleteReques
 		return
 	}
 
-	instanceID := model.InstanceID.ValueInt64()
-	if err := r.client.DestroyInstance(ctx, instanceID); err != nil {
-		resp.Diagnostics.AddError("Error destroying instance", err.Error())
+	deleteTimeout, diags := model.Timeouts.Delete(ctx, defaultDeleteTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	ctx, cancel := withTimeout(ctx, "delete", deleteTimeout)
+	defer cancel()
 
-	// Destruction is asynchronous. Keep the resource in state until the API
-	// no longer knows the instance, so a destroy that fails server-side is
-	// not silently forgotten while it keeps billing.
-	if _, err := r.client.WaitForIntendedStatus(ctx, instanceID, vastai.IntendedStatusGone, nil); err != nil {
-		resp.Diagnostics.AddError("Error waiting for instance to be destroyed", err.Error())
+	// On any error, a timeout included, the resource stays in state, so an
+	// instance that is not confirmed gone is not silently forgotten while it
+	// keeps billing.
+	if err := r.destroyAndWait(ctx, model.InstanceID.ValueInt64()); err != nil {
+		resp.Diagnostics.AddError("Error destroying instance", errDetail(ctx, err))
 		return
 	}
 }

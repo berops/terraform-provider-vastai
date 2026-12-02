@@ -126,11 +126,10 @@ func instanceResourceConfigWithState(label, targetState string) string {
 
 		  search_offer {
 		    verified    = { eq = true }
-		    datacenter  = { eq = true }
 		    vms_enabled = { eq = true }
 		    num_gpus    = { eq = 1 }
 		    disk_space  = { gte = %d }
-		    reliability = { gte = 0.94 }
+		    reliability = { gte = 0.90 }
 		  }
 		}`, testAccInstanceImage, testAccInstanceDisk, label, targetState, testAccInstanceDisk)
 }
